@@ -1,0 +1,101 @@
+name: Verify macOS FFTW shared libraries
+
+on:
+  push:
+    branches: [verify/macos-shared-fftw-20261130]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.repository == 'yousizaitianqiong/mpi4py-fft'
+    name: Double precision (${{ matrix.layout }})
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [serial, threaded]
+    env:
+      LAYOUT: ${{ matrix.layout }}
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PIP_NO_CACHE_DIR: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.8.18'
+          architecture: x64
+      - name: Prepare CPython and MPICH
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          sw_vers
+          clang --version
+          python -m venv "$RUNNER_TEMP/fft-venv"
+          py="$RUNNER_TEMP/fft-venv/bin/python"
+          "$py" -m pip install --only-binary=:all: pip==24.0 setuptools==68.2.2 wheel==0.42.0 Cython==0.29.37 numpy==1.23.5 mpi4py==4.1.1 mpich==4.3.2
+          "$py" -c 'import sys; from mpi4py import MPI; print(sys.version, MPI.get_vendor())'
+      - name: Compile double-precision FFTW
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 2 -o fftw.tgz https://fftw.org/fftw-3.3.11.tar.gz
+          printf '%s  fftw.tgz\n' 5630c24cdeb33b131612f7eb4b1a9934234754f9f388ff8617458d0be6f239a1 | shasum -a 256 -c -
+          tar xzf fftw.tgz
+          cd fftw-3.3.11
+          threads=--disable-threads
+          if [[ $LAYOUT == threaded ]]; then threads=--enable-threads; fi
+          ./configure --prefix="$RUNNER_TEMP/fftw" --enable-shared --disable-static --disable-fortran "$threads" > configure.out 2>&1 || { tail -80 configure.out; exit 1; }
+          make -j"$(sysctl -n hw.ncpu)" > build.out 2>&1 || { tail -80 build.out; exit 1; }
+          make install > install.out 2>&1 || { tail -80 install.out; exit 1; }
+          test -f "$RUNNER_TEMP/fftw/lib/libfftw3.dylib"
+          test ! -e "$RUNNER_TEMP/fftw/lib/libfftw3.a"
+          if [[ $LAYOUT == threaded ]]; then test -f "$RUNNER_TEMP/fftw/lib/libfftw3_threads.dylib"; else test ! -e "$RUNNER_TEMP/fftw/lib/libfftw3_threads.dylib"; fi
+      - name: Compare clean installs from PyPI and Git
+        shell: bash
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/fft-venv/bin/python"
+          export FFTW_INCLUDE_DIR="$RUNNER_TEMP/fftw/include" FFTW_LIBRARY_DIR="$RUNNER_TEMP/fftw/lib"
+          # Limit discovery to this prefix and the clean virtual environment.
+          export CONDA_BUILD=1
+          historical=ac510f8398f138bb860ed9f2580343e8b98cf799
+          base=e0b0a2d4847118dc4356acecefbc82ff0d76a414
+          candidate=9382bee7f41cfb67c42463bd5bc694ab3d97bc41
+          git fetch --no-tags --depth=1 https://github.com/mpi4py/mpi4py-fft.git "$historical" "$base" refs/pull/62/head
+          root="$RUNNER_TEMP/packages"
+          mkdir "$root"
+          sdist="$root/mpi4py-fft-2.0.4.tar.gz"
+          curl --fail --silent --show-error --location --retry 2 -o "$sdist" https://files.pythonhosted.org/packages/81/83/686c0a0476b2a17414daf458afaca65441313b034cadd6f80290aff6b5b7/mpi4py-fft-2.0.4.tar.gz
+          printf '%s  %s\n' 1285d1e834f508541381a81974cf749eb5b1b46b428cff7e263e8e61dab54d7d "$sdist" | shasum -a 256 -c -
+          for role in historical base candidate; do
+            revision=${!role}
+            git worktree add --detach "$root/$role" "$revision"
+            test "$(git -C "$root/$role" rev-parse HEAD)" = "$revision"
+          done
+          cd "$root"
+          status=0
+          for role in pypi historical base candidate; do
+            source="$root/$role"
+            if [[ $role == pypi ]]; then source="$sdist"; fi
+            wheels="$root/wheels-$role"
+            site="$root/installed-$role"
+            mkdir "$wheels"
+            if ! "$py" -m pip wheel --no-index --no-deps --no-build-isolation -w "$wheels" "$source" > "$role.build" 2>&1; then
+              tail -100 "$role.build"
+              status=1
+              continue
+            fi
+            wheel=("$wheels"/*.whl)
+            test "${#wheel[@]}" -eq 1
+            shasum -a 256 "${wheel[0]}"
+            "$py" -m pip install --no-index --no-deps --target "$site" "${wheel[0]}"
+            "$py" -I "$GITHUB_WORKSPACE/.github/checks/macos_fftw.py" "$role" "$LAYOUT" "$site" "$FFTW_LIBRARY_DIR" || status=1
+          done
+          exit "$status"
